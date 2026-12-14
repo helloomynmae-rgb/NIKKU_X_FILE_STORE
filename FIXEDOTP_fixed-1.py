@@ -1,518 +1,507 @@
-# SAFE DIGITAL STORE BOT
-# Features: public user menu, admin-only panel, Force Join management,
-# manual deposit proof review, balance crediting, and approval notifications.
-# No OTP collection, login-session handling, or account-access features.
-
-import asyncio
-import html
-import logging
 import os
 import sqlite3
-from datetime import datetime, timezone
+import re
+import asyncio
+import time
+import logging
+import csv
+import zipfile
+import shutil
+import html
+from datetime import datetime
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart, Command
-from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from telethon import TelegramClient, events, Button
+from telethon.errors import (
+    SessionPasswordNeededError, 
+    MessageNotModifiedError,
+    UserNotParticipantError,
+    ChatAdminRequiredError
 )
+from telethon.tl.functions.channels import GetParticipantRequest
+from telethon.tl.functions.account import GetPasswordRequest
 
-BOT_TOKEN = os.getenv("9218174877:AAE1KCi_QwOpYWtQmKrJlSVxK-uVUJS8wUU", "").strip()
-ADMIN_ID = int(os.getenv("9260949324", "0"))
-LOG_CHANNEL_ID = int(os.getenv("-1006043507569", "0"))
-SUPPORT_USERNAME = os.getenv("@NotSoBrokens", "").strip().lstrip("@")
-PAYMENT_DETAILS = os.getenv("babita.8743@ptaxis", "Contact admin for payment details.")
-DB_PATH = os.getenv("DB_PATH", "safe_store_bot.db")
+# ================= CONFIGURATION =================
+API_ID = 31848286
+API_HASH = "7043911bed9e002f74316acf5464d90d"
+BOT_TOKEN = "9002229317:AAFS_tEyx5cfsZmOZPQgGEBNOtl5H6OiBqE" 
+ADMIN_ID = 9260949324 # 👑 MAIN ADMIN ID
 
-if not BOT_TOKEN or not ADMIN_ID:
-    raise SystemExit(
-        "Set BOT_TOKEN and ADMIN_ID first. Example:\n"
-        "export BOT_TOKEN='YOUR_NEW_BOTFATHER_TOKEN'\n"
-        "export ADMIN_ID='YOUR_TELEGRAM_USER_ID'\n"
-        "export LOG_CHANNEL_ID='-1001234567890'"
-    )
+# CHANNELS
+LOG_CHANNEL_ID = -1006043507569 
+CHECK_CHANNELS = [-1005789039774]
+JOIN_URLS = [
+    "",
+    "" # REPLACE WITH PRIVATE CHANNEL INVITE LINK
+]
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
-log = logging.getLogger("safe-store")
+# LINKS & MEDIA
+TERMS_URL = "https://tgtele.onrender.com/"
 
-db = sqlite3.connect(DB_PATH)
-db.row_factory = sqlite3.Row
-db.execute("PRAGMA journal_mode=WAL")
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT DEFAULT '',
-    balance REAL DEFAULT 0,
-    joined_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS force_channels (
-    chat_id TEXT PRIMARY KEY,
-    title TEXT DEFAULT '',
-    enabled INTEGER DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS deposits (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    amount REAL NOT NULL,
-    proof_file_id TEXT,
-    status TEXT NOT NULL DEFAULT 'pending',
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    reviewed_at TEXT DEFAULT ''
-);
-""")
-db.commit()
+OTP_REGEX = r"\b\d{4,8}\b" 
+AUTO_CANCEL_SECONDS = 600 
 
-bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher()
-user_states = {}  # user_id -> {"step": "amount" | "proof", "amount": number}
+# ================= CRASH-FREE HD EMOJIS =================
+P_YES = '✅'
+P_NO = '❌'
+P_PKG = '📦'
+P_MONEY = '💰'
+P_USDT = '💲'
+P_INR = '₹'
+P_TG = '✈️'
+P_GIFT = '🎁'
+P_STATS = '📊'
+P_CARD = '💳'
+P_USERS = '👥'
+P_CAL = '📅'
+P_PC = '💻'
+P_EYE = '👁️'
+P_UPI = '🏦'
+P_CW = '👛'
+P_ON = '🟢'
+P_OFF = '🔴'
+P_ID = '🆔'
+P_KEY = '⌨️'
+P_GLOBE = '🌎'
+P_CART = '🛒'
+P_STORE = '🏬'
+P_OTP = '🔢'
+P_2FA = '🔐'
+P_FLAG = '🏳️'
+P_PHONE = '📱'
+P_WAIT = '⏳'
+P_TIME = '⏰'
+P_WARN = '⚠️'
+P_DOC = '📃'
+P_SOS = '🆘'
+P_ASST = '🤖'
+P_ACC = '👤'
 
+# ================= INITIALIZATION =================
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
+os.makedirs("sessions", exist_ok=True)
 
+session_name = f"bot_session_{BOT_TOKEN.split(':')[0]}"
+bot = TelegramClient(session_name, API_ID, API_HASH)
+bot.parse_mode = 'html'
 
-def ensure_user(user):
-    username = user.username or ""
-    db.execute(
-        "INSERT INTO users(user_id, username) VALUES(?, ?) "
-        "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",
-        (user.id, username)
-    )
+db = sqlite3.connect("otp_bot_final.db", check_same_thread=False, timeout=20)
+db.execute("PRAGMA journal_mode=WAL;")
+cur = db.cursor()
+
+active_orders = {}      
+waiting_proof = {}      
+deposit_input = {} 
+admin_dep_state = {}    
+user_spam_cooldown = {} 
+session_buy_state = {}  
+custom_dep_amt = {}     
+
+user_locks = {}
+
+def get_user_lock(uid):
+    if uid not in user_locks:
+        user_locks[uid] = asyncio.Lock()
+    return user_locks[uid]
+
+# ================= DATABASE SCHEMA =================
+def setup_db():
+    cur.executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        balance INTEGER DEFAULT 0,
+        referred_by INTEGER,
+        total_deposited INTEGER DEFAULT 0,
+        joined_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        banned INTEGER DEFAULT 0,
+        discount INTEGER DEFAULT 0,
+        terms_accepted INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS stock (
+        phone TEXT PRIMARY KEY,
+        session_file TEXT,
+        country_name TEXT,
+        country_icon TEXT DEFAULT '🌍',
+        account_year INTEGER,
+        category TEXT DEFAULT 'Good',
+        price INTEGER,
+        available INTEGER DEFAULT 1,
+        twofa TEXT DEFAULT 'None',
+        added_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS auto_prices (
+        country TEXT,
+        year TEXT,
+        price INTEGER,
+        PRIMARY KEY (country, year)
+    );
+    CREATE TABLE IF NOT EXISTS deposits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        amount INTEGER,
+        method_name TEXT,
+        status TEXT, 
+        date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        country TEXT,
+        year INTEGER,
+        price INTEGER,
+        phone TEXT,
+        otp TEXT,
+        date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS custom_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        caption TEXT,
+        qr_file_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS admins (
+        user_id INTEGER PRIMARY KEY,
+        p_add_stock INTEGER DEFAULT 0,
+        p_manage_stock INTEGER DEFAULT 0,
+        p_stats INTEGER DEFAULT 0,
+        p_bal INTEGER DEFAULT 0,
+        p_settings INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS custom_countries (
+        code TEXT PRIMARY KEY,
+        name TEXT,
+        flag TEXT
+    );
+    """)
     db.commit()
 
+setup_db()
 
-def user_menu():
-    # Telegram does not support arbitrary per-button colours.
-    # Emoji + clear labels provide a colourful appearance in Telegram clients.
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🛍️ Store", callback_data="store"),
-            InlineKeyboardButton(text="💰 Deposit", callback_data="deposit")
-        ],
-        [
-            InlineKeyboardButton(text="👤 My Profile", callback_data="profile"),
-            InlineKeyboardButton(text="📞 Support", callback_data="support")
-        ],
-    ])
+# ================= HELPER FUNCTIONS =================
+def is_bot_online():
+    res = cur.execute("SELECT value FROM settings WHERE key='bot_status'").fetchone()
+    return res[0] == 'on' if res else True
 
+def is_admin(uid):
+    if uid == ADMIN_ID: return True
+    row = cur.execute("SELECT user_id FROM admins WHERE user_id=?", (uid,)).fetchone()
+    return bool(row)
 
-def admin_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="📢 Force Join", callback_data="admin_force"),
-            InlineKeyboardButton(text="📥 Pending Deposits", callback_data="admin_pending")
-        ],
-        [
-            InlineKeyboardButton(text="📊 Statistics", callback_data="admin_stats"),
-            InlineKeyboardButton(text="🔙 User Menu", callback_data="home")
-        ],
-    ])
+def has_perm(uid, perm):
+    if uid == ADMIN_ID: return True
+    row = cur.execute(f"SELECT {perm} FROM admins WHERE user_id=?", (uid,)).fetchone()
+    return bool(row and row[0] == 1)
 
+def ensure_user(uid):
+    cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (uid,))
+    db.commit()
 
-def force_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Add Channel", callback_data="force_add")],
-        [InlineKeyboardButton(text="📋 List / Toggle Channels", callback_data="force_list")],
-        [InlineKeyboardButton(text="🗑️ Remove Channel", callback_data="force_remove")],
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_home")]
-    ])
+def get_usdt_rate():
+    res = cur.execute("SELECT value FROM settings WHERE key='usdt_rate'").fetchone()
+    try: return float(res[0]) if res else 94.0
+    except: return 94.0
 
+def get_support_url():
+    res = cur.execute("SELECT value FROM settings WHERE key='support_url'").fetchone()
+    url = res[0] if res and res[0] else "https://t.me/tgtelehelpbot"
+    if not url.startswith("http"): url = "https://" + url.replace("@", "t.me/")
+    return url
 
-def get_enabled_channels():
-    return db.execute(
-        "SELECT chat_id, title FROM force_channels WHERE enabled=1 ORDER BY title"
-    ).fetchall()
+def to_usd(inr):
+    return round(inr / get_usdt_rate(), 2)
 
+def is_user_banned(uid):
+    res = cur.execute("SELECT banned FROM users WHERE user_id=?", (uid,)).fetchone()
+    return res and res[0] == 1
 
-async def joined_all(user_id: int) -> bool:
-    for row in get_enabled_channels():
+def update_balance(uid, amount):
+    cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amount, uid))
+    db.commit()
+
+def delete_session_files(session_path):
+    base = session_path if not session_path.endswith('.session') else session_path[:-8]
+    for ext in ['.session', '.session-wal', '.session-shm', '.session-journal']:
         try:
-            member = await bot.get_chat_member(row["chat_id"], user_id)
-            if member.status in ("left", "kicked"):
-                return False
-        except Exception as exc:
-            log.warning("Force-join check failed for %s: %s", row["chat_id"], exc)
+            if os.path.exists(base + ext): os.remove(base + ext)
+        except: pass
+
+async def check_channel_joined(uid):
+    if is_admin(uid): return True
+    for ch in CHECK_CHANNELS:
+        try:
+            entity = await bot.get_entity(ch)
+            await bot(GetParticipantRequest(channel=entity, participant=uid))
+        except (UserNotParticipantError, ValueError):
+            return False
+        except Exception as e:
+            logger.error(f"Channel Check Error: {e}")
             return False
     return True
 
+COUNTRY_CODES = {
+    '1': ('USA/Canada', '🇺🇸'), '7': ('Russia', '🇷🇺'), '20': ('Egypt', '🇪🇬'),
+    '27': ('South Africa', '🇿🇦'), '31': ('Netherlands', '🇳🇱'), '32': ('Belgium', '🇧🇪'),
+    '33': ('France', '🇫🇷'), '34': ('Spain', '🇪🇸'), '39': ('Italy', '🇮🇹'), 
+    '44': ('UK', '🇬🇧'), '46': ('Sweden', '🇳🇪'), '48': ('Poland', '🇵🇱'),
+    '49': ('Germany', '🇩🇪'), '51': ('Peru', '🇵🇪'), '52': ('Mexico', '🇲🇽'),
+    '54': ('Argentina', '🇦🇷'), '55': ('Brazil', '🇧🇷'), '56': ('Chile', '🇨🇱'),
+    '57': ('Colombia', '🇨🇴'), '58': ('Venezuela', '🇻🇪'), '60': ('Malaysia', '🇲🇾'),
+    '61': ('Australia', '🇦🇺'), '62': ('Indonesia', '🇮🇩'), '63': ('Philippines', '🇵🇭'), 
+    '66': ('Thailand', '🇹🇭'), '84': ('Vietnam', '🇻🇳'), '86': ('China', '🇨🇳'), 
+    '90': ('Turkey', '🇹🇷'), '91': ('India', '🇮🇳'), '92': ('Pakistan', '🇵🇰'), 
+    '93': ('Afghanistan', '🇦ᚠ'), '94': ('Sri Lanka', '🇱🇰'), '95': ('Myanmar', '🇲🇲'),
+    '98': ('Iran', '🇮🇷'), '212': ('Morocco', '🇲🇦'), '213': ('Algeria', '🇩🇿'),
+    '234': ('Nigeria', '🇳🇬'), '254': ('Kenya', '🇰🇪'), '255': ('Tanzania', '🇹🇿'),
+    '380': ('Ukraine', '🇺🇦'), '880': ('Bangladesh', '🇧🇩'), '964': ('Iraq', '🇮🇶'),
+    '966': ('Saudi Arabia', '🇸🇦'), '971': ('UAE', '🇦🇪'), '998': ('Uzbekistan', '🇺🇿')
+}
 
-async def force_prompt(message: Message):
-    rows = get_enabled_channels()
-    buttons = []
-    for row in rows:
+def get_flag_by_country_name(name):
+    for code, (c_name, c_flag) in COUNTRY_CODES.items():
+        if c_name == name: return c_flag
+    try:
+        row = cur.execute("SELECT flag FROM custom_countries WHERE name=?", (name,)).fetchone()
+        if row: return row[0]
+    except: pass
+    return "🌍"
+
+def get_country_info(phone):
+    phone = str(phone).replace(' ', '').replace('+', '')
+    if not phone: return "Unknown", "🌍"
+    
+    try:
+        customs = cur.execute("SELECT code, name, flag FROM custom_countries").fetchall()
+        customs.sort(key=lambda x: len(x[0]), reverse=True)
+        for code, name, flag in customs:
+            if phone.startswith(code): return name, flag
+    except: pass
+
+    for length in (3, 2, 1):
+        prefix = phone[:length]
+        if prefix in COUNTRY_CODES: return COUNTRY_CODES[prefix]
+    return "Unknown", "🌍"
+
+async def detect_account_year(client):
+    year = 2024
+    try:
+        try: await client.delete_dialog('TGDNAbot')
+        except: pass
+        await client.send_message('TGDNAbot', '/start')
+        me = await client.get_me()
+        await asyncio.sleep(1)
+        await client.send_message('TGDNAbot', str(me.id)) 
+        for _ in range(8):
+            await asyncio.sleep(1.5)
+            msgs = await client.get_messages('TGDNAbot', limit=3)
+            for m in msgs:
+                if m.text and ('Created:' in m.text or 'Age:' in m.text or 'Registration' in m.text):
+                    match = re.search(r'(?:Created|Age|Registration)[^\d]*(\d{4})', m.text, re.IGNORECASE)
+                    if match: return int(match.group(1))
+    except Exception: pass
+    return year
+
+# ================= LOGGING LOGIC =================
+async def process_referral_bonus(uid, amount):
+    row = cur.execute("SELECT referred_by FROM users WHERE user_id=?", (uid,)).fetchone()
+    ref = row[0] if row else None
+    if ref:
+        pct_row = cur.execute("SELECT value FROM settings WHERE key='ref_percent'").fetchone()
+        pct = float(pct_row[0]) if pct_row else 3.0
+        if pct > 0:
+            bonus = int(amount * (pct / 100))
+            if bonus > 0:
+                update_balance(ref, bonus)
+                try: await bot.send_message(ref, f"{P_GIFT} <b>Referral Bonus!</b>\nYour referral <code>{uid}</code> deposited {P_INR}{amount}.\n{P_YES} You earned <b>{P_INR}{bonus}</b>!")
+                except: pass
+
+async def log_primary_deposit(uid, amt, method):
+    try:
         try:
-            chat = await bot.get_chat(row["chat_id"])
-            if chat.username:
-                buttons.append([InlineKeyboardButton(
-                    text=f"📣 Join {row['title'] or chat.title or chat.username}",
-                    url=f"https://t.me/{chat.username}"
-                )])
-        except Exception:
-            continue
-    buttons.append([InlineKeyboardButton(text="✅ I Joined — Check Again", callback_data="check_join")])
-    await message.answer(
-        "🔒 <b>Channel Join Required</b>\n\n"
-        "Bot use karne se pehle listed channel(s) join karo, phir Check Again dabao.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
+            user = await bot.get_entity(int(uid))
+            username = html.escape(user.username) if user.username else "NoUsername"
+        except:
+            username = "NoUsername"
+        t = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        msg = (f"{P_YES} <b>NEW DEPOSIT SUCCESSFUL</b>\n\n{P_ACC} Uꜱᴇʀ ID: <code>{uid}</code>\n👤 Uꜱᴇʀɴᴀᴍᴇ: @{username}\n{P_MONEY} Aᴍᴏᴜɴᴛ: {P_INR}{amt}\n{P_CARD} Mᴇᴛʜᴏᴅ: {method}\n{P_TIME} Tɪᴍᴇ: {t}\n\n<i>Tʜᴀɴᴋꜱ Fᴏʀ Dᴇᴘᴏꜱɪᴛ Iɴ Fʀᴇꜱʜ Tɢ!</i>")
+        try: await bot.send_message(LOG_CHANNEL_ID, msg)
+        except Exception as e: logger.error(f"Failed Log: {e}")
+    except Exception as e: logger.error(f"Global Dep Log Err: {e}")
 
+async def log_primary_purchase(uid, country, price, amount, year, qty):
+    try:
+        t = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        msg = (f"{P_CART} <b>NEW PURCHASE SUCCESSFUL</b>\n\n{P_ID} Uꜱᴇʀ Iᴅ: <code>{uid}</code>\n{P_GLOBE} Cᴏᴜɴᴛʀʏ: {country}\n{P_MONEY} Pʀɪᴄᴇ: {P_INR}{price}\n{P_CARD} Tᴏᴛᴀʟ Pᴀɪᴅ: {P_INR}{amount}\n{P_CAL} Yᴇᴀʀ: {year}\n{P_PKG} Qᴜᴀɴᴛɪᴛʏ: {qty}\n{P_TIME} Tɪᴍᴇ: {t}")
+        try: await bot.send_message(LOG_CHANNEL_ID, msg)
+        except: pass
+    except Exception as e: logger.error(f"Pur Log Err: {e}")
 
-async def require_join_message(message: Message) -> bool:
-    if is_admin(message.from_user.id):
-        return True
-    if not await joined_all(message.from_user.id):
-        await force_prompt(message)
-        return False
-    return True
+# ================= MENU HELPERS =================
+def get_persistent_menu(uid):
+    rows = [
+        [Button.text("🛒 Buy Account", resize=True), Button.text("👤 My Profile", resize=True)],
+        [Button.text("📁 Buy Sessions", resize=True)],
+        [Button.text("💰 Deposit", resize=True), Button.text("📊 My Stats", resize=True)],
+        [Button.text("📞 Support", resize=True)]
+    ]
+    if is_admin(uid): rows.append([Button.text("🔐 Admin Panel", resize=True)])
+    return rows
 
-
-@dp.message(CommandStart())
-async def start(message: Message):
-    ensure_user(message.from_user)
-    if not await require_join_message(message):
-        return
-    text = (
-        "✨ <b>WELCOME TO DIGITAL STORE</b>\n\n"
-        "Neeche diye gaye buttons se menu use karo.\n"
-        "💰 Deposit request admin approval ke baad balance mein add hogi."
-    )
-    await message.answer(text, reply_markup=user_menu())
-
-
-@dp.message(Command("admin"))
-async def admin_command(message: Message):
-    if not is_admin(message.from_user.id):
-        return await message.answer("⛔ Admin access only.")
-    await message.answer("🛡️ <b>ADMIN CONTROL PANEL</b>", reply_markup=admin_menu())
-
-
-@dp.callback_query(F.data == "check_join")
-async def check_join(call: CallbackQuery):
-    if await joined_all(call.from_user.id) or is_admin(call.from_user.id):
-        await call.answer("✅ Join verified!", show_alert=True)
-        await call.message.answer("✨ Welcome! Choose an option:", reply_markup=user_menu())
+async def send_main_menu(event, uid):
+    me = await bot.get_me()
+    pct_row = cur.execute("SELECT value FROM settings WHERE key='ref_percent'").fetchone()
+    pct = pct_row[0] if pct_row else "3"
+    msg = (f"👋 <b>Welcome to TG ACC STORE!</b>\n\n"
+           f"{P_GIFT} <b>Refer & Earn:</b>\nInvite friends and earn {pct}% of their deposits!\n"
+           f"{P_GLOBE} <code>https://t.me/{me.username}?start=ref_{uid}</code>")
+    
+    if isinstance(event, events.CallbackQuery.Event):
+        try: await event.delete()
+        except: pass
+        await bot.send_message(uid, msg, buttons=get_persistent_menu(uid))
     else:
-        await call.answer("Pehle required channel join karo.", show_alert=True)
+        await event.respond(msg, buttons=get_persistent_menu(uid))
 
+# ================= DEPOSIT HANDLERS =================
+def format_payment_buttons(buttons):
+    n = len(buttons)
+    res = []
+    for i in range(0, n, 2): res.append(buttons[i:i+2])
+    return res
 
-@dp.callback_query(F.data == "home")
-async def home(call: CallbackQuery):
-    if not is_admin(call.from_user.id) and not await joined_all(call.from_user.id):
-        await call.answer("Required channel join karo pehle.", show_alert=True)
-        return
-    await call.message.edit_text("✨ <b>MAIN MENU</b>", reply_markup=user_menu())
-    await call.answer()
+async def deposit_menu(event):
+    msg = f"{P_CARD} <b>Select Payment Method:</b>\n\n👇 Choose any payment method below to load funds."
+    flat_buttons = []
+    customs = cur.execute("SELECT name FROM custom_payments").fetchall()
+    for c in customs:
+        flat_buttons.append(Button.inline(f"💳 {c[0]}", f"depm_{c[0]}"))
+    
+    if not flat_buttons:
+        msg += "\n\n⚠️ No active payment methods found at the moment."
+    
+    btns = format_payment_buttons(flat_buttons)
+    await bot.send_message(event.chat_id, msg, buttons=btns)
 
+def get_admin_custom_keypad(dep_id):
+    return [
+        [Button.inline("1", f"dkp|{dep_id}|1"), Button.inline("2", f"dkp|{dep_id}|2"), Button.inline("3", f"dkp|{dep_id}|3")],
+        [Button.inline("4", f"dkp|{dep_id}|4"), Button.inline("5", f"dkp|{dep_id}|5"), Button.inline("6", f"dkp|{dep_id}|6")],
+        [Button.inline("7", f"dkp|{dep_id}|7"), Button.inline("8", f"dkp|{dep_id}|8"), Button.inline("9", f"dkp|{dep_id}|9")],
+        [Button.inline("🔙 Del", f"dkp|{dep_id}|del"), Button.inline("0", f"dkp|{dep_id}|0"), Button.inline("✅ Confirm", f"dkp|{dep_id}|conf")],
+        [Button.inline("❌ Cancel", f"dkp|{dep_id}|cancel")]
+    ]
 
-@dp.callback_query(F.data == "store")
-async def store(call: CallbackQuery):
-    if not is_admin(call.from_user.id) and not await joined_all(call.from_user.id):
-        await call.answer("Required channel join karo pehle.", show_alert=True)
-        return
-    await call.answer()
-    await call.message.answer(
-        "🛍️ <b>STORE</b>\n\nStore items yahan admin apne legitimate digital products ke liye add kar sakta hai.\n"
-        "Abhi deposit aur balance features active hain."
-    )
+async def manual_deposit_init(event, method):
+    uid = event.sender_id
+    deposit_input[uid] = {'step': 'wait_amt', 'method': method}
+    await event.edit(f"{P_CARD} <b>{method} Deposit</b>\n\n👇 Reply to this message with the <b>AMOUNT</b> in ₹ (INR) you want to deposit.", buttons=[[Button.inline("❌ Cancel", "cancel_action")]])
 
+# ================= BUYING FLOW =================
+async def show_countries(event, flow, page=1):
+    limit = 10
+    offset = (page - 1) * limit
+    
+    total_row = cur.execute("SELECT COUNT(DISTINCT country_name) FROM stock WHERE available=1").fetchone()
+    total = total_row[0] if total_row else 0
+    rows = cur.execute("SELECT country_icon, country_name, COUNT(*) FROM stock WHERE available=1 GROUP BY country_name ORDER BY country_name ASC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        
+    if not rows and page == 1: 
+        err_msg = f"{P_NO} <b>Stock is Empty right now. Check back later!</b>"
+        if isinstance(event, events.CallbackQuery.Event): return await event.edit(err_msg)
+        else: return await event.respond(err_msg)
+    
+    title = f"{P_STORE} <b>Bulk Sessions Menu</b>" if flow == 'bulk' else f"{P_CART} <b>Single Account Menu</b>"
+    msg = f"{title}\n\n{P_GLOBE} <b>Select a Region below to view available numbers (Page {page}).</b>\n{P_USDT} Rate: 1 USDT = {P_INR}{get_usdt_rate()}\n\n"
+    
+    btns = []
+    for (i, n, c) in rows:
+        btns.append([Button.inline(f"{i} {n} ({c})", f"bc|{flow}|{n[:20]}")])
 
-@dp.callback_query(F.data == "profile")
-async def profile(call: CallbackQuery):
-    ensure_user(call.from_user)
-    row = db.execute(
-        "SELECT balance FROM users WHERE user_id=?", (call.from_user.id,)
-    ).fetchone()
-    await call.answer()
-    await call.message.answer(
-        f"👤 <b>MY PROFILE</b>\n\n"
-        f"🆔 User ID: <code>{call.from_user.id}</code>\n"
-        f"💎 Balance: <b>₹{float(row['balance']):.2f}</b>"
-    )
+    nav = []
+    if page > 1: nav.append(Button.inline("Prev", f"pg_c|{flow}|{page-1}"))
+    if offset + limit < total: nav.append(Button.inline("Next", f"pg_c|{flow}|{page+1}"))
+    if nav: btns.append(nav)
+    btns.append([Button.inline("Cancel", "cancel_action")])
+    
+    if isinstance(event, events.CallbackQuery.Event): await event.edit(msg, buttons=btns)
+    else: await event.respond(msg, buttons=btns)
 
+async def show_years(event, flow, country):
+    rows = cur.execute("SELECT account_year, price, COUNT(*) FROM stock WHERE available=1 AND country_name LIKE ? GROUP BY account_year, price ORDER BY account_year DESC", (f"{country}%",)).fetchall()
+    if not rows: return await event.answer("❌ Out of stock for this country.", alert=True)
 
-@dp.callback_query(F.data == "support")
-async def support(call: CallbackQuery):
-    await call.answer()
-    if SUPPORT_USERNAME:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📞 Contact Support", url=f"https://t.me/{SUPPORT_USERNAME}")
-        ]])
-        await call.message.answer("Need help? Support team se contact karo.", reply_markup=kb)
-    else:
-        await call.message.answer("📞 Support ke liye admin ko message karo.")
+    uid = event.sender_id
+    disc_row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
+    discount = disc_row[0] if disc_row else 0
 
+    msg = f"{P_CAL} <b>Select Account Year</b>\n{P_GLOBE} Country: <b>{country}</b>\n\n"
+    btns = []
+    
+    for (y, p, c) in rows:
+        disp_p = p if discount == 0 else int(p * (100 - discount) / 100)
+        disc_text = f" (-{discount}%)" if discount > 0 else ""
+        btns.append([Button.inline(f"{y} | ₹{disp_p}{disc_text} | {c}", f"by|{flow}|{country}|{y}|{p}")])
 
-@dp.callback_query(F.data == "deposit")
-async def deposit_start(call: CallbackQuery):
-    if not is_admin(call.from_user.id) and not await joined_all(call.from_user.id):
-        await call.answer("Required channel join karo pehle.", show_alert=True)
-        return
-    user_states[call.from_user.id] = {"step": "amount"}
-    await call.answer()
-    await call.message.answer(
-        "💰 <b>NEW DEPOSIT</b>\n\n"
-        "Payment details:\n<code>" + html.escape(PAYMENT_DETAILS) + "</code>\n\n"
-        "Ab deposit amount INR mein bhejo. Example: <code>100</code>"
-    )
+    btns.append([Button.inline("Back to Countries", f"pg_c|{flow}|1")])
+    await event.edit(msg, buttons=btns)
 
+async def confirm_purchase(event, country, year, price_str):
+    uid = event.sender_id
+    base_price = int(price_str)
+    
+    bal_row = cur.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
+    bal = bal_row[0] if bal_row else 0
+    disc_row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
+    discount = disc_row[0] if disc_row else 0
+    final_price = base_price if discount == 0 else int(base_price * (100 - discount) / 100)
 
-@dp.message()
-async def text_and_proof_handler(message: Message):
-    uid = message.from_user.id
-    state = user_states.get(uid)
-    if not state:
-        return
-    if state.get("step") == "force_add" and is_admin(uid):
-        raw = (message.text or "").strip()
-        try:
-            chat = await bot.get_chat(raw)
-            chat_id = str(chat.id)
-            title = chat.title or chat.username or chat_id
-            db.execute(
-                "INSERT INTO force_channels(chat_id, title, enabled) VALUES(?,?,1) "
-                "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, enabled=1",
-                (chat_id, title)
-            )
-            db.commit()
-            user_states.pop(uid, None)
-            return await message.answer(
-                f"✅ Force Join channel added: <b>{html.escape(title)}</b>\\n"
-                "Confirm bot is an admin in that channel.",
-                reply_markup=force_menu()
-            )
-        except Exception as exc:
-            log.warning("Force channel add failed: %s", exc)
-            return await message.answer(
-                "⚠️ Channel nahi mila. @username ya -100... chat ID check karo. "
-                "Bot ko channel mein add/admin karna bhi zaroori hai."
-            )
-    if state["step"] == "amount":
-        try:
-            amount = float((message.text or "").replace(",", "").strip())
-            if amount <= 0 or amount > 1000000:
-                raise ValueError
-        except (ValueError, TypeError):
-            return await message.answer("⚠️ Valid amount bhejo. Example: 100")
-        state["amount"] = round(amount, 2)
-        state["step"] = "proof"
-        return await message.answer(
-            f"✅ Amount: <b>₹{amount:.2f}</b>\n\n"
-            "Ab payment ka screenshot/photo bhejo. Admin verify karke approve ya reject karega."
-        )
+    msg = (f"{P_CART} <b>Confirm Your Purchase</b>\n\n"
+           f"{P_FLAG} <b>Country:</b> {country}\n"
+           f"{P_CAL} <b>Year:</b> {year}\n"
+           f"{P_MONEY} <b>Final Price:</b> {P_INR}{final_price}\n\n"
+           f"{P_CARD} <b>Your Balance:</b> {P_INR}{bal}\n\n"
+           f"❓ Do you want to proceed with this purchase?")
+    
+    btns = [
+        [Button.inline("Yes, Buy Now", f"buy_cf|{country}|{year}|{base_price}")],
+        [Button.inline("No, Cancel", "cancel_action")]
+    ]
+    await event.edit(msg, buttons=btns)
 
-    if state["step"] == "proof":
-        if not message.photo:
-            return await message.answer("📸 Payment screenshot photo ke roop mein bhejo.")
-        amount = state["amount"]
-        file_id = message.photo[-1].file_id
-        cur = db.execute(
-            "INSERT INTO deposits(user_id, amount, proof_file_id) VALUES(?,?,?)",
-            (uid, amount, file_id)
-        )
-        dep_id = cur.lastrowid
+async def process_purchase(event, country, year_str, price_str):
+    uid, base_price = event.sender_id, int(price_str)
+
+    disc_row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
+    discount = disc_row[0] if disc_row else 0
+    final_price = base_price if discount == 0 else int(base_price * (100 - discount) / 100)
+
+    async with get_user_lock(uid):
+        row = cur.execute("SELECT phone, session_file, country_icon, account_year, twofa FROM stock WHERE country_name LIKE ? AND account_year=? AND price=? AND available=1 LIMIT 1", (f"{country}%", int(year_str), base_price)).fetchone()
+
+        if not row:
+            return await event.answer("❌ Sold out! Another user just bought this account.", alert=True)
+        
+        phone, sess, c_icon, actual_year, twofa_pass = row
+
+        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (final_price, uid, final_price))
+        if cur.rowcount == 0:
+            return await event.answer(f"❌ Insufficient Balance! Need ₹{final_price}", alert=True)
+
+        cur.execute("UPDATE stock SET available=0 WHERE phone=?", (phone,))
         db.commit()
-        user_states.pop(uid, None)
-        await message.answer(
-            f"🕒 Deposit request <b>#{dep_id}</b> submit ho gayi.\n"
-            "Admin verification ke baad result milega."
-        )
-        username = ("@" + message.from_user.username) if message.from_user.username else "Not set"
-        caption = (
-            "📥 <b>NEW DEPOSIT REQUEST</b>\n\n"
-            f"🆔 User ID: <code>{uid}</code>\n"
-            f"👤 Username: {html.escape(username)}\n"
-            f"💵 Amount: <b>₹{amount:.2f}</b>\n"
-            f"🧾 Deposit ID: <code>{dep_id}</code>\n"
-            "🟡 Status: Pending"
-        )
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="✅ Approve", callback_data=f"dep_ok:{dep_id}"),
-            InlineKeyboardButton(text="❌ Reject", callback_data=f"dep_no:{dep_id}")
-        ]])
-        try:
-            await bot.send_photo(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
-        except Exception as exc:
-            log.exception("Could not send deposit to admin: %s", exc)
-            await message.answer("⚠️ Request save ho gayi, lekin admin ko notify nahi kar paya. Admin se contact karo.")
-        if LOG_CHANNEL_ID:
-            try:
-                await bot.send_message(LOG_CHANNEL_ID, caption)
-            except Exception as exc:
-                log.warning("Initial deposit log failed: %s", exc)
 
-
-@dp.callback_query(F.data.startswith("dep_ok:"))
-async def approve_deposit(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    dep_id = int(call.data.split(":")[1])
-    row = db.execute("SELECT * FROM deposits WHERE id=?", (dep_id,)).fetchone()
-    if not row:
-        return await call.answer("Deposit not found.", show_alert=True)
-    if row["status"] != "pending":
-        return await call.answer("Already reviewed.", show_alert=True)
-
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    db.execute("UPDATE deposits SET status='approved', reviewed_at=? WHERE id=?", (now, dep_id))
-    db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (row["amount"], row["user_id"]))
-    db.commit()
-
-    user = await bot.get_chat(row["user_id"])
-    username = ("@" + user.username) if user.username else "Not set"
-    amount = float(row["amount"])
-    notice = (
-        "✅ <b>DEPOSIT APPROVED</b>\n\n"
-        f"🆔 User ID: <code>{row['user_id']}</code>\n"
-        f"👤 Username: {html.escape(username)}\n"
-        f"💵 Amount Paid: <b>₹{amount:.2f}</b>\n"
-        f"🧾 Deposit ID: <code>{dep_id}</code>\n"
-        "💳 Method: Manual payment proof\n"
-        f"🕒 Approved: {now}\n"
-        "🟢 Status: Approved"
-    )
+    await event.edit(f"🔄 <b>Fetching Number (+{phone})...</b>")
+    clean_sess = sess if not sess.endswith(".session") else sess[:-8]
+    client = TelegramClient(clean_sess, API_ID, API_HASH)
+    
     try:
-        await bot.send_message(row["user_id"], f"🎉 Your deposit of ₹{amount:.2f} has been approved and added to your balance.")
+        await client.connect()
+        if not await client.is_user_authorized(): raise Exception("Session dead")
     except Exception:
-        pass
-    if LOG_CHANNEL_ID:
-        try:
-            await bot.send_message(LOG_CHANNEL_ID, notice)
-        except Exception as exc:
-            log.warning("Approval channel notification failed: %s", exc)
-    await call.message.edit_caption((call.message.caption or "") + "\n\n✅ APPROVED")
-    await call.answer("Deposit approved and balance credited.")
-
-
-@dp.callback_query(F.data.startswith("dep_no:"))
-async def reject_deposit(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    dep_id = int(call.data.split(":")[1])
-    row = db.execute("SELECT * FROM deposits WHERE id=?", (dep_id,)).fetchone()
-    if not row:
-        return await call.answer("Deposit not found.", show_alert=True)
-    if row["status"] != "pending":
-        return await call.answer("Already reviewed.", show_alert=True)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    db.execute("UPDATE deposits SET status='rejected', reviewed_at=? WHERE id=?", (now, dep_id))
-    db.commit()
-    try:
-        await bot.send_message(row["user_id"], f"❌ Your deposit request #{dep_id} was rejected. Please contact admin if you need help.")
-    except Exception:
-        pass
-    await call.message.edit_caption((call.message.caption or "") + "\n\n❌ REJECTED")
-    await call.answer("Deposit rejected.")
-
-
-@dp.callback_query(F.data == "admin_home")
-async def admin_home(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    await call.message.edit_text("🛡️ <b>ADMIN CONTROL PANEL</b>", reply_markup=admin_menu())
-    await call.answer()
-
-
-@dp.callback_query(F.data == "admin_force")
-async def admin_force(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    await call.message.edit_text("📢 <b>FORCE JOIN MANAGEMENT</b>", reply_markup=force_menu())
-    await call.answer()
-
-
-@dp.callback_query(F.data == "force_add")
-async def force_add(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    user_states[call.from_user.id] = {"step": "force_add"}
-    await call.answer()
-    await call.message.answer(
-        "➕ Channel ka @username ya numeric chat ID bhejo.\n"
-        "Bot ko us channel ka admin banana zaroori hai."
-    )
-
-
-@dp.callback_query(F.data == "force_list")
-async def force_list(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    rows = db.execute("SELECT * FROM force_channels ORDER BY title").fetchall()
-    if not rows:
-        await call.message.answer("Abhi koi Force Join channel add nahi hai.")
-    for r in rows:
-        status = "🟢 ON" if r["enabled"] else "🔴 OFF"
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(
-                text=("🔴 Turn OFF" if r["enabled"] else "🟢 Turn ON"),
-                callback_data=f"force_toggle:{r['chat_id']}"
-            )
-        ]])
-        await call.message.answer(
-            f"📢 <b>{html.escape(r['title'] or r['chat_id'])}</b>\n"
-            f"ID: <code>{html.escape(r['chat_id'])}</code>\nStatus: {status}",
-            reply_markup=kb
-        )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "force_remove")
-async def force_remove_start(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    rows = db.execute("SELECT chat_id, title FROM force_channels").fetchall()
-    if not rows:
-        return await call.answer("No channels to remove.", show_alert=True)
-    buttons = [[InlineKeyboardButton(
-        text=f"🗑️ {r['title'] or r['chat_id']}",
-        callback_data=f"force_del:{r['chat_id']}"
-    )] for r in rows]
-    await call.message.answer("Remove which channel?", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("force_toggle:"))
-async def force_toggle(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    chat_id = call.data.split(":", 1)[1]
-    db.execute(
-        "UPDATE force_channels SET enabled=CASE enabled WHEN 1 THEN 0 ELSE 1 END WHERE chat_id=?",
-        (chat_id,)
-    )
-    db.commit()
-    await call.answer("Force Join setting updated.")
-    await force_list(call)
-
-
-@dp.callback_query(F.data.startswith("force_del:"))
-async def force_del(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    chat_id = call.data.split(":", 1)[1]
-    db.execute("DELETE FROM force_channels WHERE chat_id=?", (chat_id,))
-    db.commit()
-    await call.answer("Channel removed.")
-    await force_list(call)
-
-
-@dp.callback_query(F.data == "admin_pending")
-async def admin_pending(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
-        return await call.answer("Admin only.", show_alert=True)
-    rows = db.execute(
-        "SELECT id, user_id, amount FROM deposits WHERE status='pending' ORDER BY id DESC LIMIT 20"
-    ).fetchall()
-    if not rows:
-        await call.message.answer("✅ No pending deposits.")
-    for r in rows:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="✅ Approve", callback_data=f"dep_ok:{r['id']}"),
-            InlineKeyboardButton(text="❌ Reject", callback_data=f"dep_no:{r['
+        async with get_user_lock(uid):
+            cur.execute("DELETE FROM stock WHERE phone=?", (phone,))
+            cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (final_price, uid))
+            db.commit()
+        await client.disconnect()
+        delete_session_file
